@@ -346,12 +346,13 @@ Signed-off-by: GL-MT3600BE ImmortalWrt Builder <builder@local>
  	netif_napi_del(&eth->rx_napi);
 --- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
 +++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
-@@ -221,7 +221,7 @@ mtk_flow_get_dsa_port(struct net_device
+@@ -231,7 +231,8 @@ mtk_flow_get_dsa_port(struct net_device
  static int
  mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
  			   struct net_device *dev, const u8 *dest_mac,
--			   int *wed_index, u16 *wcid)
-+			   int *wed_index, u16 *wcid, u32 priority)
+-			   int *wed_index, u16 *wcid, unsigned int num_tags)
++			   int *wed_index, u16 *wcid, unsigned int num_tags,
++			   u32 priority)
  {
  	struct mtk_wdma_info info = {};
  	struct mtk_mac *mac;
@@ -388,12 +389,15 @@ Signed-off-by: GL-MT3600BE ImmortalWrt Builder <builder@local>
  		case FLOW_ACTION_CSUM:
  			break;
  		case FLOW_ACTION_VLAN_PUSH:
-@@ -478,7 +487,7 @@ mtk_flow_offload_replace(struct mtk_eth
+@@ -544,8 +553,9 @@ mtk_flow_offload_replace(struct mtk_eth
  	}
  
  	err = mtk_flow_set_output_device(eth, &foe, odev, data.eth.h_dest,
--					 &wed_index, &wcid);
-+					 &wed_index, &wcid, priority);
+-					 &wed_index, &wcid,
+-					 data.vlan.num + data.pppoe.num);
++					 &wed_index, &wcid,
++					 data.vlan.num + data.pppoe.num,
++					 priority);
  	if (err)
  		return err;
  
