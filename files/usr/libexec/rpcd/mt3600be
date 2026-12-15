@@ -1,0 +1,221 @@
+#!/bin/sh
+# rpcd ubus plugin for GL-MT3600BE hardware status, HQoS, and per-device connections
+
+. /usr/share/libubox/jshn.sh
+
+case "$1" in
+	list)
+		echo '{ "status": {}, "clients": {} }'
+		;;
+	call)
+		case "$2" in
+			status)
+				cpu_mc=0
+				if [ -r /sys/class/thermal/thermal_zone0/temp ]; then
+					read -r cpu_mc < /sys/class/thermal/thermal_zone0/temp
+				fi
+
+				wifi_mc=-1
+				fan_rpm=0
+				fan_pwm=0
+				for d in /sys/class/hwmon/hwmon*; do
+					[ -r "$d/name" ] || continue
+					read -r name < "$d/name"
+					case "$name" in
+						pwmfan)
+							[ -r "$d/fan1_input" ] && read -r fan_rpm < "$d/fan1_input"
+							[ -r "$d/pwm1" ] && read -r fan_pwm < "$d/pwm1"
+							;;
+						mt7996*|mt7990*|phy*)
+							if [ -r "$d/temp1_input" ]; then
+								read -r wt < "$d/temp1_input"
+								case "$wt" in
+									''|*[!0-9-]*) ;;
+									*)
+										[ "$wt" -gt "$wifi_mc" ] && wifi_mc="$wt"
+										;;
+								esac
+							fi
+							;;
+					esac
+				done
+
+				case "$cpu_mc" in ''|*[!0-9-]*) cpu_mc=0 ;; esac
+				case "$fan_rpm" in ''|*[!0-9]*) fan_rpm=0 ;; esac
+				case "$fan_pwm" in ''|*[!0-9]*) fan_pwm=0 ;; esac
+
+				fan_pct=$(( (fan_pwm * 100 + 127) / 255 ))
+				turbo=0
+				[ -f /var/run/mt3600be_fan_turbo ] && turbo=1
+
+				switch_state=$(/usr/bin/mt3600be-button state 2>/dev/null || echo "unknown")
+
+				wed_enabled=0
+				if [ -r /sys/module/mt7996e/parameters/wed_enable ]; then
+					read -r we < /sys/module/mt7996e/parameters/wed_enable
+					case "$we" in Y|y|1) wed_enabled=1 ;; esac
+				fi
+				wed_active=0
+				if [ -d /sys/kernel/debug/wed0 ] || [ -d /sys/kernel/debug/mtk_wed0 ]; then
+					wed_active=1
+				fi
+
+				hw_offload_cfg=$(uci -q get firewall.@defaults[0].flow_offloading_hw)
+				[ "$hw_offload_cfg" = "1" ] && hw_offload_cfg=1 || hw_offload_cfg=0
+
+				ppe_entries=0
+				for pf in /sys/kernel/debug/mtk_ppe/bind /sys/kernel/debug/mtk_ppe0/bind /sys/kernel/debug/mtk_ppe1/bind; do
+					if [ -r "$pf" ]; then
+						c=$(wc -l < "$pf" 2>/dev/null)
+						case "$c" in ''|*[!0-9]*) c=0 ;; esac
+						ppe_entries=$((ppe_entries + c))
+					fi
+				done
+
+				hqos_supported=0
+				hqos_active=0
+				if [ -r /sys/kernel/debug/mtk_eth/hqos ]; then
+					hqos_supported=1
+					if grep -q '^enabled 1$' /sys/kernel/debug/mtk_eth/hqos 2>/dev/null; then
+						hqos_active=1
+					fi
+				fi
+
+				ct_count=0
+				ct_max=0
+				[ -r /proc/sys/net/netfilter/nf_conntrack_count ] && read -r ct_count < /proc/sys/net/netfilter/nf_conntrack_count
+				[ -r /proc/sys/net/netfilter/nf_conntrack_max ] && read -r ct_max < /proc/sys/net/netfilter/nf_conntrack_max
+				case "$ct_count" in ''|*[!0-9]*) ct_count=0 ;; esac
+				case "$ct_max" in ''|*[!0-9]*) ct_max=0 ;; esac
+
+				json_init
+				json_add_int "cpu_temp_mc" "$cpu_mc"
+				json_add_int "wifi_temp_mc" "$wifi_mc"
+				json_add_int "fan_rpm" "$fan_rpm"
+				json_add_int "fan_pwm" "$fan_pwm"
+				json_add_int "fan_percent" "$fan_pct"
+				json_add_boolean "fan_turbo" "$turbo"
+				json_add_string "switch_state" "$switch_state"
+				json_add_boolean "wed_enabled" "$wed_enabled"
+				json_add_boolean "wed_active" "$wed_active"
+				json_add_boolean "hw_offload_cfg" "$hw_offload_cfg"
+				json_add_int "ppe_entries" "$ppe_entries"
+				json_add_boolean "hqos_supported" "$hqos_supported"
+				json_add_boolean "hqos_active" "$hqos_active"
+				json_add_int "ct_count" "$ct_count"
+				json_add_int "ct_max" "$ct_max"
+				json_dump
+				;;
+
+			clients)
+				ct_count=0
+				ct_max=0
+				[ -r /proc/sys/net/netfilter/nf_conntrack_count ] && read -r ct_count < /proc/sys/net/netfilter/nf_conntrack_count
+				[ -r /proc/sys/net/netfilter/nf_conntrack_max ] && read -r ct_max < /proc/sys/net/netfilter/nf_conntrack_max
+				case "$ct_count" in ''|*[!0-9]*) ct_count=0 ;; esac
+				case "$ct_max" in ''|*[!0-9]*) ct_max=0 ;; esac
+
+				# Aggregate per-device active connections directly from /proc/net/nf_conntrack
+				# enriched with /tmp/dhcp.leases and /proc/net/arp (pure BusyBox awk, <15ms)
+				awk -v ct_count="$ct_count" -v ct_max="$ct_max" '
+				function json_esc(s) {
+					gsub(/\\/, "\\\\", s)
+					gsub(/"/, "\\\"", s)
+					return s
+				}
+				BEGIN {
+					# 1. Read DHCP leases: <ts> <mac> <ip> <host> <cid>
+					while ((getline line < "/tmp/dhcp.leases") > 0) {
+						n = split(line, a, /[ \t]+/)
+						if (n >= 4) {
+							ip = a[3]
+							mac[ip] = toupper(a[2])
+							if (a[4] != "*" && a[4] != "") host[ip] = a[4]
+							known[ip] = 1
+						}
+					}
+					close("/tmp/dhcp.leases")
+
+					# 2. Read ARP table for LAN clients (br-lan / lan)
+					getline < "/proc/net/arp"
+					while ((getline line < "/proc/net/arp") > 0) {
+						n = split(line, a, /[ \t]+/)
+						if (n >= 6 && a[3] != "0x0" && a[4] != "00:00:00:00:00:00") {
+							if (a[6] ~ /^br-lan|^lan/) {
+								ip = a[1]
+								if (!(ip in mac)) mac[ip] = toupper(a[4])
+								known[ip] = 1
+							}
+						}
+					}
+					close("/proc/net/arp")
+
+					# 3. Parse /proc/net/nf_conntrack
+					total_offload = 0
+					while ((getline line < "/proc/net/nf_conntrack") > 0) {
+						n = split(line, a, /[ \t]+/)
+						if (n < 6) continue
+						proto = a[3]
+						is_offload = (index(line, "[OFFLOAD]") > 0) ? 1 : 0
+						if (is_offload) total_offload++
+
+						# Extract first src= (original direction) and bytes= counters
+						src = ""; dst = ""; b_idx = 0; tx_b = 0; rx_b = 0
+						for (i = 5; i <= n; i++) {
+							if (src == "" && substr(a[i], 1, 4) == "src=") {
+								src = substr(a[i], 5)
+							} else if (dst == "" && substr(a[i], 1, 4) == "dst=") {
+								dst = substr(a[i], 5)
+							} else if (substr(a[i], 1, 6) == "bytes=") {
+								b_idx++
+								if (b_idx == 1) tx_b = substr(a[i], 7) + 0
+								else if (b_idx == 2) rx_b = substr(a[i], 7) + 0
+							}
+						}
+
+						# Match LAN client IP (prefer known LAN IP in src or dst)
+						cip = ""
+						if (src in known) {
+							cip = src
+						} else if (dst in known) {
+							cip = dst
+							tmp = tx_b; tx_b = rx_b; rx_b = tmp
+						} else if (src ~ /^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[01])\.)/) {
+							cip = src
+							known[cip] = 1
+						} else if (dst ~ /^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[01])\.)/) {
+							cip = dst
+							known[cip] = 1
+							tmp = tx_b; tx_b = rx_b; rx_b = tmp
+						}
+
+						if (cip == "") continue
+						tot[cip]++
+						if (proto == "tcp") tcp[cip]++
+						else if (proto == "udp") udp[cip]++
+						else oth[cip]++
+						if (is_offload) off[cip]++
+						tx[cip] += tx_b
+						rx[cip] += rx_b
+					}
+					close("/proc/net/nf_conntrack")
+
+					# Emit JSON
+					printf "{\"ct_count\":%d,\"ct_max\":%d,\"ct_offload\":%d,\"clients\":[", ct_count, ct_max, total_offload
+					first = 1
+					for (ip in known) {
+						t = tot[ip] + 0
+						h = (ip in host) ? host[ip] : ""
+						m = (ip in mac) ? mac[ip] : ""
+						if (!first) printf ","
+						first = 0
+						printf "{\"ip\":\"%s\",\"mac\":\"%s\",\"hostname\":\"%s\",\"total\":%d,\"tcp\":%d,\"udp\":%d,\"other\":%d,\"offload\":%d,\"tx_bytes\":%.0f,\"rx_bytes\":%.0f}", \
+							json_esc(ip), json_esc(m), json_esc(h), \
+							t, tcp[ip]+0, udp[ip]+0, oth[ip]+0, off[ip]+0, tx[ip]+0, rx[ip]+0
+					}
+					printf "]}\n"
+				}'
+				;;
+		esac
+		;;
+esac

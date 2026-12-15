@@ -1,0 +1,11 @@
+#!/bin/sh /etc/rc.common
+
+START=96
+
+boot() {
+	/usr/bin/mt3600be-button sync
+}
+
+start() {
+	/usr/bin/mt3600be-button sync
+}

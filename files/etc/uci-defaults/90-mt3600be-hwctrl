@@ -1,0 +1,25 @@
+#!/bin/sh
+# First-boot defaults for GL.iNet GL-MT3600BE (ImmortalWrt + WED 3.1 + HQoS + Hardware Control)
+
+# 1. Enable Firewall4 Software + Hardware Flow Offloading (MT7987 PPE + WED 3.1)
+#    Only set if not already explicitly configured by user.
+if [ -z "$(uci -q get firewall.@defaults[0].flow_offloading)" ]; then
+	uci set firewall.@defaults[0].flow_offloading='1'
+	uci set firewall.@defaults[0].flow_offloading_hw='1'
+	uci commit firewall
+fi
+
+# 2. Enable conntrack byte accounting for per-device traffic display & raise max conntrack
+if ! grep -q 'nf_conntrack_acct' /etc/sysctl.conf 2>/dev/null; then
+	cat <<'EOF' >> /etc/sysctl.conf
+net.netfilter.nf_conntrack_acct=1
+net.netfilter.nf_conntrack_max=65536
+EOF
+fi
+
+# 3. Enable fancontrol, hwbutton, and hqos services
+/etc/init.d/fancontrol enable 2>/dev/null || true
+/etc/init.d/hwbutton enable 2>/dev/null || true
+/etc/init.d/hqos enable 2>/dev/null || true
+
+exit 0

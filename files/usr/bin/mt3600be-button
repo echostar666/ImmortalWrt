@@ -1,0 +1,269 @@
+#!/bin/sh
+# GL-MT3600BE physical toggle switch (BTN_0 / GPIO 3) & reset button action engine
+
+. /lib/functions.sh
+
+SWITCH_STATE_FILE="/var/run/mt3600be_switch_state"
+TURBO_FLAG="/var/run/mt3600be_fan_turbo"
+LED_NIGHT_FLAG="/var/run/mt3600be_led_night"
+
+led_blink() {
+	local count="${1:-2}"
+	local led=""
+	if [ -d /sys/class/leds/white:status ]; then
+		led="/sys/class/leds/white:status"
+	elif [ -d /sys/class/leds/blue:status ]; then
+		led="/sys/class/leds/blue:status"
+	else
+		return 0
+	fi
+
+	# Skip blinking if LEDs are currently turned off in night mode
+	[ -f "$LED_NIGHT_FLAG" ] && return 0
+
+	local orig_trig orig_br i
+	orig_trig=$(sed -n 's/.*\[\(.*\)\].*/\1/p' "$led/trigger" 2>/dev/null)
+	orig_br=$(cat "$led/brightness" 2>/dev/null)
+
+	echo none > "$led/trigger" 2>/dev/null
+	i=0
+	while [ "$i" -lt "$count" ]; do
+		echo 0 > "$led/brightness" 2>/dev/null
+		usleep 120000 2>/dev/null || sleep 1
+		echo 1 > "$led/brightness" 2>/dev/null
+		usleep 120000 2>/dev/null || sleep 1
+		i=$((i + 1))
+	done
+
+	[ -n "$orig_trig" ] && echo "$orig_trig" > "$led/trigger" 2>/dev/null
+	[ -n "$orig_br" ] && [ "$orig_trig" = "none" ] && echo "$orig_br" > "$led/brightness" 2>/dev/null
+}
+
+read_switch_gpio() {
+	# Read live GPIO state for "mode" toggle switch from kernel debugfs
+	if [ -r /sys/kernel/debug/gpio ]; then
+		local line
+		line=$(grep -E 'mode[[:space:]]*\)' /sys/kernel/debug/gpio 2>/dev/null | head -n1)
+		if [ -n "$line" ]; then
+			case "$line" in
+				*" hi"*|*"hi "*) echo "on"; return 0 ;;
+				*" lo"*|*"lo "*) echo "off"; return 0 ;;
+			esac
+		fi
+	fi
+	if [ -r "$SWITCH_STATE_FILE" ]; then
+		cat "$SWITCH_STATE_FILE"
+		return 0
+	fi
+	echo "unknown"
+	return 1
+}
+
+set_wifi_state() {
+	local target="$1" # on | off
+	local disable_val="0"
+	[ "$target" = "off" ] && disable_val="1"
+
+	local changed=0
+	for sec in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'); do
+		uci set "wireless.${sec}.disabled=${disable_val}"
+		changed=1
+	done
+	if [ "$changed" -eq 1 ]; then
+		uci commit wireless
+		wifi reload
+		logger -t hwbutton "Wi-Fi set to $target"
+	fi
+}
+
+toggle_wifi_state() {
+	local any_enabled=0 sec dis
+	for sec in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'); do
+		dis=$(uci -q get "wireless.${sec}.disabled")
+		[ "${dis:-0}" != "1" ] && any_enabled=1
+	done
+	if [ "$any_enabled" -eq 1 ]; then
+		set_wifi_state "off"
+	else
+		set_wifi_state "on"
+	fi
+}
+
+set_wg_state() {
+	local target="$1" iface="$2"
+	[ -n "$iface" ] || iface="wg0"
+	if ! uci -q get "network.${iface}" >/dev/null 2>&1; then
+		logger -t hwbutton "WireGuard interface '$iface' not found in /etc/config/network"
+		return 1
+	fi
+	if [ "$target" = "on" ]; then
+		uci set "network.${iface}.disabled=0"
+		uci commit network
+		ifup "$iface"
+	else
+		uci set "network.${iface}.disabled=1"
+		uci commit network
+		ifdown "$iface"
+	fi
+	logger -t hwbutton "Interface '$iface' set to $target"
+}
+
+set_led_mode() {
+	local target="$1" # on = normal LEDs, off = night mode (LEDs off)
+	local d
+	if [ "$target" = "off" ]; then
+		touch "$LED_NIGHT_FLAG"
+		for d in /sys/class/leds/*:status; do
+			[ -d "$d" ] || continue
+			echo none > "$d/trigger" 2>/dev/null
+			echo 0 > "$d/brightness" 2>/dev/null
+		done
+		logger -t hwbutton "LED night mode enabled (LEDs off)"
+	else
+		rm -f "$LED_NIGHT_FLAG"
+		/etc/init.d/led restart 2>/dev/null || {
+			[ -w /sys/class/leds/blue:status/brightness ] && echo 1 > /sys/class/leds/blue:status/brightness 2>/dev/null
+		}
+		logger -t hwbutton "LED normal mode restored"
+	fi
+}
+
+toggle_led_mode() {
+	if [ -f "$LED_NIGHT_FLAG" ]; then
+		set_led_mode "on"
+	else
+		set_led_mode "off"
+	fi
+}
+
+set_fan_turbo() {
+	local target="$1"
+	if [ "$target" = "on" ]; then
+		touch "$TURBO_FLAG"
+		logger -t hwbutton "Fan turbo mode enabled (100% PWM)"
+	else
+		rm -f "$TURBO_FLAG"
+		logger -t hwbutton "Fan turbo mode disabled (back to curve)"
+	fi
+	killall -HUP mt3600be-fancontrol 2>/dev/null || true
+}
+
+toggle_fan_turbo() {
+	if [ -f "$TURBO_FLAG" ]; then
+		set_fan_turbo "off"
+	else
+		set_fan_turbo "on"
+	fi
+}
+
+handle_switch() {
+	local raw_state="$1" # on | off
+	echo "$raw_state" > "$SWITCH_STATE_FILE"
+
+	config_load hwbutton
+	local enabled action invert led_fb wg_iface on_cmd off_cmd
+	config_get_bool enabled mode enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+
+	config_get action mode action "wifi"
+	config_get_bool invert mode invert 0
+	config_get_bool led_fb mode led_feedback 1
+	config_get wg_iface mode wg_interface "wg0"
+	config_get on_cmd mode on_cmd ""
+	config_get off_cmd mode off_cmd ""
+
+	local state="$raw_state"
+	if [ "$invert" -eq 1 ]; then
+		[ "$raw_state" = "on" ] && state="off" || state="on"
+	fi
+
+	logger -t hwbutton "Toggle switch -> $state (action=$action)"
+
+	case "$action" in
+		none)
+			return 0
+			;;
+		wifi)
+			set_wifi_state "$state"
+			;;
+		wireguard)
+			set_wg_state "$state" "$wg_iface"
+			;;
+		led)
+			set_led_mode "$state"
+			;;
+		fan_turbo)
+			set_fan_turbo "$state"
+			;;
+		custom)
+			if [ "$state" = "on" ] && [ -n "$on_cmd" ]; then
+				sh -c "$on_cmd" &
+			elif [ "$state" = "off" ] && [ -n "$off_cmd" ]; then
+				sh -c "$off_cmd" &
+			fi
+			;;
+	esac
+
+	[ "$led_fb" -eq 1 ] && led_blink 2 &
+}
+
+handle_reset_short() {
+	config_load hwbutton
+	local action led_fb short_cmd
+	config_get action reset short_action "none"
+	config_get_bool led_fb reset led_feedback 1
+	config_get short_cmd reset short_cmd ""
+
+	[ "$action" = "none" ] && return 0
+
+	logger -t hwbutton "Reset button short press (action=$action)"
+
+	case "$action" in
+		reboot)
+			[ "$led_fb" -eq 1 ] && led_blink 3
+			sync
+			reboot
+			;;
+		wifi_toggle)
+			toggle_wifi_state
+			[ "$led_fb" -eq 1 ] && led_blink 2 &
+			;;
+		led_toggle)
+			toggle_led_mode
+			;;
+		fan_turbo_toggle)
+			toggle_fan_turbo
+			[ "$led_fb" -eq 1 ] && led_blink 2 &
+			;;
+		custom)
+			if [ -n "$short_cmd" ]; then
+				sh -c "$short_cmd" &
+				[ "$led_fb" -eq 1 ] && led_blink 2 &
+			fi
+			;;
+	esac
+}
+
+case "$1" in
+	switch)
+		handle_switch "$2"
+		;;
+	sync)
+		config_load hwbutton
+		config_get_bool do_sync mode sync_on_boot 0
+		if [ "$do_sync" -eq 1 ]; then
+			st=$(read_switch_gpio)
+			[ "$st" = "on" ] || [ "$st" = "off" ] && handle_switch "$st"
+		else
+			# Record current switch position without triggering actions
+			st=$(read_switch_gpio)
+			[ "$st" = "on" ] || [ "$st" = "off" ] && echo "$st" > "$SWITCH_STATE_FILE"
+		fi
+		;;
+	reset_short)
+		handle_reset_short
+		;;
+	state)
+		read_switch_gpio
+		;;
+esac

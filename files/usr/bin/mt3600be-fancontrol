@@ -1,0 +1,277 @@
+#!/bin/sh
+# GL-MT3600BE (MT7987A + MT7990) smooth PWM fan curve daemon
+# Controls /sys/class/hwmon/*/pwm1 (pwmfan) using CPU LVTS & MT7990 Wi-Fi temps.
+
+. /lib/functions.sh
+
+PWM_PATH=""
+RPM_PATH=""
+TURBO_FLAG="/var/run/mt3600be_fan_turbo"
+STATE_FILE="/var/run/mt3600be_fan_state"
+
+find_pwmfan() {
+	local d name
+	for d in /sys/class/hwmon/hwmon*; do
+		[ -r "$d/name" ] || continue
+		read -r name < "$d/name"
+		if [ "$name" = "pwmfan" ] && [ -w "$d/pwm1" ]; then
+			PWM_PATH="$d/pwm1"
+			[ -r "$d/fan1_input" ] && RPM_PATH="$d/fan1_input"
+			return 0
+		fi
+	done
+	return 1
+}
+
+read_cpu_temp_mc() {
+	local t
+	if [ -r /sys/class/thermal/thermal_zone0/temp ]; then
+		read -r t < /sys/class/thermal/thermal_zone0/temp
+		case "$t" in
+			''|*[!0-9-]*) return 1 ;;
+			*) echo "$t"; return 0 ;;
+		esac
+	fi
+	return 1
+}
+
+read_wifi_temp_mc() {
+	local d name t max_t=""
+	for d in /sys/class/hwmon/hwmon*; do
+		[ -r "$d/name" ] || continue
+		read -r name < "$d/name"
+		case "$name" in
+			mt7996*|mt7990*|phy*)
+				if [ -r "$d/temp1_input" ]; then
+					read -r t < "$d/temp1_input"
+					case "$t" in
+						''|*[!0-9-]*) continue ;;
+					esac
+					if [ -z "$max_t" ] || [ "$t" -gt "$max_t" ]; then
+						max_t="$t"
+					fi
+				fi
+				;;
+		esac
+	done
+	[ -n "$max_t" ] && { echo "$max_t"; return 0; }
+	return 1
+}
+
+clamp() {
+	local v="$1" lo="$2" hi="$3"
+	[ "$v" -lt "$lo" ] && v="$lo"
+	[ "$v" -gt "$hi" ] && v="$hi"
+	echo "$v"
+}
+
+pct_to_pwm() {
+	local pct
+	pct=$(clamp "$1" 0 100)
+	if [ "$pct" -le 0 ]; then
+		echo 0
+	elif [ "$pct" -ge 100 ]; then
+		echo 255
+	else
+		echo $(( (pct * 255 + 50) / 100 ))
+	fi
+}
+
+load_config() {
+	config_load fancontrol
+	config_get ENABLED main enabled '1'
+	config_get MODE main mode 'auto'
+	config_get MANUAL_PCT main manual_percent '50'
+	config_get SENSOR main sensor 'max'
+	config_get INTERVAL main interval '3'
+	config_get HYST main hysteresis '3'
+	config_get KICK_PCT main kickstart_percent '40'
+	config_get KICK_SEC main kickstart_sec '2'
+	config_get FAILSAFE_T main failsafe_temp '95'
+
+	config_get T1 main curve_t1 '48'
+	config_get P1 main curve_p1 '0'
+	config_get T2 main curve_t2 '55'
+	config_get P2 main curve_p2 '30'
+	config_get T3 main curve_t3 '65'
+	config_get P3 main curve_p3 '55'
+	config_get T4 main curve_t4 '75'
+	config_get P4 main curve_p4 '80'
+	config_get T5 main curve_t5 '85'
+	config_get P5 main curve_p5 '100'
+
+	INTERVAL=$(clamp "${INTERVAL:-3}" 1 30)
+	HYST=$(clamp "${HYST:-3}" 0 15)
+	MANUAL_PCT=$(clamp "${MANUAL_PCT:-50}" 0 100)
+	KICK_PCT=$(clamp "${KICK_PCT:-40}" 0 100)
+	KICK_SEC=$(clamp "${KICK_SEC:-2}" 0 5)
+	FAILSAFE_T=$(clamp "${FAILSAFE_T:-95}" 75 110)
+
+	# Ensure curve temperatures are strictly non-decreasing
+	[ "$T2" -lt "$T1" ] && T2="$T1"
+	[ "$T3" -lt "$T2" ] && T3="$T2"
+	[ "$T4" -lt "$T3" ] && T4="$T3"
+	[ "$T5" -lt "$T4" ] && T5="$T4"
+}
+
+interp_pct() {
+	local temp_mc="$1" ta="$2" pa="$3" tb="$4" pb="$5"
+	local ta_mc=$(( ta * 1000 ))
+	local tb_mc=$(( tb * 1000 ))
+	if [ "$tb_mc" -le "$ta_mc" ]; then
+		echo "$pb"
+		return
+	fi
+	echo $(( pa + (pb - pa) * (temp_mc - ta_mc) / (tb_mc - ta_mc) ))
+}
+
+calc_curve_pct() {
+	local temp_mc="$1" was_running="$2"
+	local t1_mc=$(( T1 * 1000 ))
+	local t2_mc=$(( T2 * 1000 ))
+	local t3_mc=$(( T3 * 1000 ))
+	local t4_mc=$(( T4 * 1000 ))
+	local t5_mc=$(( T5 * 1000 ))
+	local hyst_mc=$(( HYST * 1000 ))
+	local stop_mc=$(( t1_mc - hyst_mc ))
+	local pct
+
+	if [ "$temp_mc" -ge $(( FAILSAFE_T * 1000 )) ]; then
+		echo 100
+		return
+	fi
+
+	if [ "$temp_mc" -ge "$t5_mc" ]; then
+		pct="$P5"
+	elif [ "$temp_mc" -ge "$t4_mc" ]; then
+		pct=$(interp_pct "$temp_mc" "$T4" "$P4" "$T5" "$P5")
+	elif [ "$temp_mc" -ge "$t3_mc" ]; then
+		pct=$(interp_pct "$temp_mc" "$T3" "$P3" "$T4" "$P4")
+	elif [ "$temp_mc" -ge "$t2_mc" ]; then
+		pct=$(interp_pct "$temp_mc" "$T2" "$P2" "$T3" "$P3")
+	elif [ "$temp_mc" -ge "$t1_mc" ]; then
+		# If P1 == 0 and temp is just between T1 and T2, keep fan spinning smoothly
+		if [ "$P1" -eq 0 ] && [ "$P2" -gt 0 ]; then
+			pct=$(interp_pct "$temp_mc" "$T1" "$P1" "$T2" "$P2")
+			[ "$pct" -gt 0 ] && [ "$pct" -lt 20 ] && pct=20
+		else
+			pct=$(interp_pct "$temp_mc" "$T1" "$P1" "$T2" "$P2")
+		fi
+	else
+		if [ "$was_running" -eq 1 ] && [ "$P1" -eq 0 ] && [ "$temp_mc" -gt "$stop_mc" ]; then
+			# Hysteresis band: hold minimum gentle speed until cooled below T1 - hyst
+			pct=20
+			[ "$P2" -gt 0 ] && [ "$P2" -lt "$pct" ] && pct="$P2"
+		else
+			pct="$P1"
+		fi
+	fi
+
+	clamp "$pct" 0 100
+}
+
+write_pwm() {
+	local val="$1"
+	[ -w "$PWM_PATH" ] && echo "$val" > "$PWM_PATH" 2>/dev/null
+}
+
+# Wait briefly on boot for hwmon/pwmfan to appear
+tries=0
+while ! find_pwmfan; do
+	tries=$((tries + 1))
+	[ "$tries" -ge 15 ] && {
+		logger -t fancontrol "pwmfan hwmon device not found, exiting"
+		exit 1
+	}
+	sleep 1
+done
+
+load_config
+
+if [ "$ENABLED" != "1" ]; then
+	exit 0
+fi
+
+# Handle SIGHUP for live config reload without restarting
+RELOAD=0
+trap 'RELOAD=1' HUP
+trap 'exit 0' INT TERM
+
+prev_pwm=-1
+was_running=0
+
+logger -t fancontrol "started on $PWM_PATH (mode=$MODE sensor=$SENSOR interval=${INTERVAL}s)"
+
+while true; do
+	if [ "$RELOAD" -eq 1 ]; then
+		load_config
+		RELOAD=0
+	fi
+
+	cpu_mc=$(read_cpu_temp_mc 2>/dev/null || echo "")
+	wifi_mc=$(read_wifi_temp_mc 2>/dev/null || echo "")
+
+	eff_mc=""
+	case "$SENSOR" in
+		cpu)
+			eff_mc="$cpu_mc"
+			;;
+		wifi)
+			eff_mc="${wifi_mc:-$cpu_mc}"
+			;;
+		*)
+			if [ -n "$cpu_mc" ] && [ -n "$wifi_mc" ]; then
+				if [ "$wifi_mc" -gt "$cpu_mc" ]; then
+					eff_mc="$wifi_mc"
+				else
+					eff_mc="$cpu_mc"
+				fi
+			else
+				eff_mc="${cpu_mc:-$wifi_mc}"
+			fi
+			;;
+	esac
+
+	if [ -f "$TURBO_FLAG" ]; then
+		target_pct=100
+	elif [ "$MODE" = "manual" ]; then
+		target_pct="$MANUAL_PCT"
+		# Thermal failsafe even in manual mode
+		if [ -n "$eff_mc" ] && [ "$eff_mc" -ge $(( FAILSAFE_T * 1000 )) ]; then
+			target_pct=100
+		fi
+	else
+		if [ -z "$eff_mc" ]; then
+			# Fail-safe: full speed if temperature cannot be read
+			target_pct=100
+		else
+			target_pct=$(calc_curve_pct "$eff_mc" "$was_running")
+		fi
+	fi
+
+	target_pwm=$(pct_to_pwm "$target_pct")
+
+	# Kickstart pulse when starting from 0 RPM so 3.3V fan reliably spins up
+	if [ "$was_running" -eq 0 ] && [ "$target_pwm" -gt 0 ] && [ "$KICK_SEC" -gt 0 ]; then
+		kick_pwm=$(pct_to_pwm "$KICK_PCT")
+		if [ "$kick_pwm" -gt "$target_pwm" ]; then
+			write_pwm "$kick_pwm"
+			sleep "$KICK_SEC"
+		fi
+	fi
+
+	if [ "$target_pwm" -ne "$prev_pwm" ]; then
+		write_pwm "$target_pwm"
+		prev_pwm="$target_pwm"
+	fi
+
+	if [ "$target_pwm" -gt 0 ]; then
+		was_running=1
+	else
+		was_running=0
+	fi
+
+	printf '%s %s %s %s\n' "${eff_mc:-0}" "$target_pct" "$target_pwm" "$([ -f "$TURBO_FLAG" ] && echo 1 || echo 0)" > "$STATE_FILE"
+
+	sleep "$INTERVAL"
+done

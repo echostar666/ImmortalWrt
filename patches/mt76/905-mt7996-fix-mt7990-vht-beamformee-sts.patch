@@ -1,0 +1,20 @@
+From: Local Fix <dev@local>
+Subject: [PATCH 5/5] wifi: mt76: mt7996: advertise VHT beamformee STS 2 on MT7990
+
+MT7990 supports 3 RX chains (STS 3, encoded as 2) on 5 GHz rather than
+4 STS (encoded as 3). Advertising STS 3 causes VHT beamforming negotiation
+issues with 4-stream peers.
+
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -1406,8 +1406,10 @@
+ 	if (is_mt7992(phy->mt76->dev))
+ 		*cap |= FIELD_PREP(IEEE80211_VHT_CAP_BEAMFORMEE_STS_MASK, 4);
++	else if (is_mt7990(phy->mt76->dev))
++		*cap |= FIELD_PREP(IEEE80211_VHT_CAP_BEAMFORMEE_STS_MASK, 2);
+ 	else
+ 		*cap |= FIELD_PREP(IEEE80211_VHT_CAP_BEAMFORMEE_STS_MASK, 3);
+ 
+ 	*cap &= ~(IEEE80211_VHT_CAP_SOUNDING_DIMENSIONS_MASK |
+ 		  IEEE80211_VHT_CAP_SU_BEAMFORMER_CAPABLE |
+ 		  IEEE80211_VHT_CAP_MU_BEAMFORMER_CAPABLE);

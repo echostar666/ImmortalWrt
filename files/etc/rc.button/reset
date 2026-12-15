@@ -1,0 +1,35 @@
+#!/bin/sh
+# Physical reset button (label="reset", KEY_RESTART, GPIO 4)
+# Preserves standard OpenWrt safety:
+#   >= 5s : Factory reset (jffs2reset -y && reboot)
+#   2..4s : Reboot
+#   < 2s  : Configurable short-press action (/etc/config/hwbutton)
+
+. /lib/functions.sh
+
+OVERLAY="$( grep ' /overlay ' /proc/mounts )"
+
+case "$ACTION" in
+pressed)
+	[ -z "$OVERLAY" ] && return 0
+	return 5
+;;
+timeout)
+	. /etc/diag.sh
+	set_state failsafe
+;;
+released)
+	if [ "$SEEN" -lt 2 ]; then
+		/usr/bin/mt3600be-button reset_short
+	elif [ "$SEEN" -lt 5 ]; then
+		echo "REBOOT" > /dev/console
+		sync
+		reboot
+	elif [ "$SEEN" -ge 5 ] && [ -n "$OVERLAY" ]; then
+		echo "FACTORY RESET" > /dev/console
+		jffs2reset -y && reboot &
+	fi
+;;
+esac
+
+return 0

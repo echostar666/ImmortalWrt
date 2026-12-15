@@ -1,0 +1,72 @@
+From: Local Fix <dev@local>
+Subject: [PATCH 1/5] wifi: mt76: mt7996: default to host TXWI and clamp CT parse length
+
+Commit 55218e636092 ("Revert \"wifi: mt76: mt7996: fill txd by host driver\"")
+re-enabled firmware SDO 802.3 TXD generation for normal hardware-encapsulated
+data frames, citing TX checksum offload as a key motivation. However, mt7996
+does not advertise TX checksum offload in hw->netdev_features (only
+NETIF_F_RXCSUM), and relying on SDO to derive TXD causes:
+
+1. Severe IPv4 NAT Wi-Fi download throughput collapse (30-47 Mbps instead of
+   line rate) accompanied by firmware FBM errors ("whFbmFreeFrameACQueue:
+   ReDir Fail"), BA misses, and A-MSDU collapse (openwrt/mt76#1043).
+2. Progressive TCP throughput degradation and unrecoverable client stalls
+   under continuous load on MT7990 (openwrt/mt76#1065).
+
+Add a module parameter `sdo_txd` (default: false) so the host driver fills the
+TXWI and sets MT_CT_INFO_APPLY_TXD by default, while still allowing opt-in
+testing of SDO TXD offload via `sdo_txd=1`.
+
+Also clamp `tx_info->buf[1].len` to `min_t(int, tx_info->buf[1].len,
+MT_CT_PARSE_LEN)` so short frames (< 72 bytes, e.g. pure TCP ACKs or ARP)
+cannot DMA-read beyond the mapped linear skb head.
+
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -5,11 +5,16 @@
+ 
+ #include <linux/etherdevice.h>
+ #include <linux/if_vlan.h>
++#include <linux/moduleparam.h>
+ #include <linux/timekeeping.h>
+ #include "coredump.h"
+ #include "mt7996.h"
+ #include "../dma.h"
+ #include "mac.h"
+ #include "mcu.h"
++
++static bool sdo_txd;
++module_param(sdo_txd, bool, 0644);
++MODULE_PARM_DESC(sdo_txd, "Offload 802.3 TXD generation to firmware SDO (default: false)");
+ 
+ static struct mt76_wcid *mt7996_rx_get_wcid(struct mt7996_dev *dev,
+@@ -1311,10 +1316,16 @@
+ 
+-	/* mt76_tx_status_skb_add() clears info->control.flags */
+-	host_txd = !is_8023 ||
++	/* mt76_tx_status_skb_add() clears info->control.flags.
++	 * Default to host-filled TXWI/TXD unless sdo_txd is explicitly
++	 * enabled: SDO 802.3 TXD generation triggers severe IPv4 NAT
++	 * download degradation (#1043) and progressive MT7990 TCP
++	 * throughput collapse (#1065) on affected firmwares, while
++	 * mt7996 does not enable TX checksum offload anyway.
++	 */
++	host_txd = !sdo_txd || !is_8023 ||
+ 		   (info->control.flags & IEEE80211_TX_CTRL_EXPLICIT_UP);
+ 	/* SDO does not take the TID of a VLAN tagged frame from its DSCP */
+ 	if (is_8023)
+ 		host_txd |= eth_type_vlan(((struct ethhdr *)hdr)->h_proto);
+ 
+ 	pid = mt76_tx_status_skb_add(mdev, wcid, tx_info->skb);
+ 	memset(txwi_ptr, 0, MT_TXD_SIZE);
+@@ -1397,8 +1408,8 @@
+ 	tx_info->skb = NULL;
+ 
+-	/* pass partial skb header to fw */
+-	tx_info->buf[1].len = MT_CT_PARSE_LEN;
++	/* pass partial skb header to fw, clamped to mapped headlen */
++	tx_info->buf[1].len = min_t(int, tx_info->buf[1].len, MT_CT_PARSE_LEN);
+ 	tx_info->buf[1].skip_unmap = true;
+ 	tx_info->nbuf = MT_CT_DMA_BUF_NUM;
+ 
+ 	return 0;

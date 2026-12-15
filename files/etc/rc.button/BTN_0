@@ -1,0 +1,12 @@
+#!/bin/sh
+# Physical toggle switch (label="mode", BTN_0, GPIO 3, EV_SW)
+case "$ACTION" in
+	pressed)
+		/usr/bin/mt3600be-button switch on
+		;;
+	released)
+		/usr/bin/mt3600be-button switch off
+		;;
+esac
+
+return 0

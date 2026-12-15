@@ -1,0 +1,21 @@
+#!/bin/sh /etc/rc.common
+
+START=97
+STOP=10
+USE_PROCD=1
+
+start_service() {
+	/usr/bin/mt3600be-hqos start
+}
+
+stop_service() {
+	/usr/bin/mt3600be-hqos stop
+}
+
+reload_service() {
+	/usr/bin/mt3600be-hqos reload
+}
+
+service_triggers() {
+	procd_add_reload_trigger "hqos"
+}

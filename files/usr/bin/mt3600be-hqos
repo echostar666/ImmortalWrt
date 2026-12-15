@@ -1,0 +1,292 @@
+#!/bin/sh
+# GL-MT3600BE MT7987A Hardware QoS (PPE + QDMA V3 + Wi-Fi DSCP/WMM) controller
+
+. /lib/functions.sh
+
+HQOS_DBG="/sys/kernel/debug/mtk_eth/hqos"
+NFT_TABLE="mt3600be_hqos"
+NFT_FILE="/var/run/mt3600be_hqos.nft"
+
+clamp() {
+	local v="$1" lo="$2" hi="$3"
+	case "$v" in ''|*[!0-9]*) v="$lo" ;; esac
+	[ "$v" -lt "$lo" ] && v="$lo"
+	[ "$v" -gt "$hi" ] && v="$hi"
+	echo "$v"
+}
+
+hqos_write() {
+	[ -w "$HQOS_DBG" ] && echo "$1" > "$HQOS_DBG" 2>/dev/null
+}
+
+stop_hqos() {
+	nft delete table inet "$NFT_TABLE" 2>/dev/null || true
+	rm -f "$NFT_FILE"
+	hqos_write "enable 0"
+	logger -t hqos "MT7987 hardware QoS disabled"
+}
+
+emit_rule_match() {
+	local src_ip="$1" src_mac="$2" proto="$3" ports="$4"
+	local expr=""
+
+	if [ -n "$src_ip" ]; then
+		case "$src_ip" in
+			*:*) expr="$expr ip6 saddr $src_ip" ;;
+			*)   expr="$expr ip saddr $src_ip" ;;
+		esac
+	fi
+	if [ -n "$src_mac" ]; then
+		expr="$expr ether saddr $src_mac"
+	fi
+	if [ -n "$ports" ]; then
+		case "$proto" in
+			tcp) expr="$expr tcp dport { $ports }" ;;
+			udp) expr="$expr udp dport { $ports }" ;;
+			*)   expr="$expr th dport { $ports }" ;;
+		esac
+	elif [ -n "$proto" ] && [ "$proto" != "all" ]; then
+		expr="$expr meta l4proto $proto"
+	fi
+
+	echo "$expr"
+}
+
+emit_rule_match_reply() {
+	local dst_ip="$1" proto="$2" ports="$3"
+	local expr=""
+
+	if [ -n "$dst_ip" ]; then
+		case "$dst_ip" in
+			*:*) expr="$expr ip6 daddr $dst_ip" ;;
+			*)   expr="$expr ip daddr $dst_ip" ;;
+		esac
+	fi
+	if [ -n "$ports" ]; then
+		case "$proto" in
+			tcp) expr="$expr tcp sport { $ports }" ;;
+			udp) expr="$expr udp sport { $ports }" ;;
+			*)   expr="$expr th sport { $ports }" ;;
+		esac
+	elif [ -n "$proto" ] && [ "$proto" != "all" ]; then
+		expr="$expr meta l4proto $proto"
+	fi
+
+	echo "$expr"
+}
+
+dscp_action() {
+	local dscp="$1"
+	[ "$MARK_DSCP" = "1" ] || return 0
+	case "$dscp" in
+		cs0|cs1|cs2|cs3|cs4|cs5|cs6|ef|af11|af21|af31|af41)
+			echo "ip dscp set $dscp ip6 dscp set $dscp"
+			;;
+		*)
+			;;
+	esac
+}
+
+CUSTOM_TIER=5
+CUSTOM_NFT_RULES=""
+
+process_custom_rule() {
+	local sec="$1"
+	local r_en r_tier r_ip r_mac r_proto r_ports r_up r_down r_dscp
+	config_get_bool r_en "$sec" enabled 1
+	[ "$r_en" -eq 1 ] || return 0
+
+	config_get r_tier "$sec" tier "1"
+	config_get r_ip "$sec" ip ""
+	config_get r_mac "$sec" mac ""
+	config_get r_proto "$sec" proto "all"
+	config_get r_ports "$sec" ports ""
+	config_get r_up "$sec" limit_up_mbps "0"
+	config_get r_down "$sec" limit_down_mbps "0"
+	config_get r_dscp "$sec" dscp ""
+
+	local tier_num
+	case "$r_tier" in
+		q1|1) tier_num=1; [ -z "$r_dscp" ] && r_dscp="$Q1_DSCP" ;;
+		q2|2) tier_num=2; [ -z "$r_dscp" ] && r_dscp="$Q2_DSCP" ;;
+		q3|3) tier_num=3; [ -z "$r_dscp" ] && r_dscp="$Q3_DSCP" ;;
+		q4|4) tier_num=4; [ -z "$r_dscp" ] && r_dscp="$Q4_DSCP" ;;
+		limit)
+			if [ "$CUSTOM_TIER" -gt 8 ]; then
+				logger -t hqos "Max 4 custom per-device hardware rate-limit tiers reached, skipping $sec"
+				return 0
+			fi
+			tier_num="$CUSTOM_TIER"
+			CUSTOM_TIER=$((CUSTOM_TIER + 1))
+
+			local up_k down_k q_wan q_lan
+			up_k=$(( $(clamp "$r_up" 0 2500) * 1000 ))
+			down_k=$(( $(clamp "$r_down" 0 2500) * 1000 ))
+			q_wan=$(( 3 + tier_num ))
+			q_lan=$(( 15 + tier_num ))
+
+			hqos_write "q $q_wan 0 0 $up_k 4"
+			hqos_write "q $q_lan 1 0 $down_k 4"
+			;;
+		*)
+			return 0
+			;;
+	esac
+
+	local match_fwd match_rev d_act
+	match_fwd=$(emit_rule_match "$r_ip" "$r_mac" "$r_proto" "$r_ports")
+	[ -n "$match_fwd" ] || return 0
+	d_act=$(dscp_action "$r_dscp")
+
+	CUSTOM_NFT_RULES="${CUSTOM_NFT_RULES}		${match_fwd} meta priority set 0:${tier_num} ${d_act} accept
+"
+	# Also match return direction by IP if an IP was specified (MAC is only on LAN ingress)
+	if [ -n "$r_ip" ]; then
+		match_rev=$(emit_rule_match_reply "$r_ip" "$r_proto" "$r_ports")
+		if [ -n "$match_rev" ]; then
+			CUSTOM_NFT_RULES="${CUSTOM_NFT_RULES}		${match_rev} meta priority set 0:${tier_num} ${d_act} accept
+"
+		fi
+	fi
+}
+
+start_hqos() {
+	if [ ! -w "$HQOS_DBG" ]; then
+		logger -t hqos "$HQOS_DBG not available (kernel HQoS patch missing?)"
+		return 1
+	fi
+
+	config_load hqos
+	local enabled
+	config_get_bool enabled main enabled 0
+	if [ "$enabled" -ne 1 ]; then
+		stop_hqos
+		return 0
+	fi
+
+	local up_mbps down_mbps sch_mode builtin_rt builtin_bulk
+	config_get up_mbps main wan_up_mbps "100"
+	config_get down_mbps main wan_down_mbps "1000"
+	config_get sch_mode main sch_mode "wfq"
+	config_get_bool MARK_DSCP main mark_dscp 1
+	config_get_bool builtin_rt main builtin_realtime 1
+	config_get_bool builtin_bulk main builtin_bulk 1
+
+	up_mbps=$(clamp "$up_mbps" 1 2500)
+	down_mbps=$(clamp "$down_mbps" 1 2500)
+
+	# Cap scheduler at 95% of ISP speed to keep ISP modem queue empty
+	local up_cap_kbps=$(( up_mbps * 950 ))
+	local down_cap_kbps=$(( down_mbps * 950 ))
+	local wfq_bit=1
+	[ "$sch_mode" = "sp" ] && wfq_bit=0
+
+	# Reset previous hardware state cleanly before applying new settings
+	hqos_write "enable 0"
+
+	# SCH0 = WAN upload (eth0 / GDM1), SCH1 = LAN wired download (eth1 / GDM2)
+	hqos_write "sch 0 $wfq_bit $up_cap_kbps"
+	hqos_write "sch 1 $wfq_bit $down_cap_kbps"
+
+	# Configure 4 standard hardware queues for BOTH WAN (Q4..Q7) and LAN (Q16..Q19)
+	for idx in 1 2 3 4; do
+		local min_p max_p wt dscp
+		config_get min_p "q${idx}" min_pct "10"
+		config_get max_p "q${idx}" max_pct "100"
+		config_get wt "q${idx}" weight "8"
+		config_get dscp "q${idx}" dscp "cs0"
+
+		min_p=$(clamp "$min_p" 0 100)
+		max_p=$(clamp "$max_p" 1 100)
+		wt=$(clamp "$wt" 1 63)
+
+		eval "Q${idx}_DSCP=\"$dscp\""
+
+		local up_min=$(( up_cap_kbps * min_p / 100 ))
+		local up_max=$(( up_cap_kbps * max_p / 100 ))
+		local dn_min=$(( down_cap_kbps * min_p / 100 ))
+		local dn_max=$(( down_cap_kbps * max_p / 100 ))
+
+		[ "$max_p" -ge 100 ] && { up_max=0; dn_max=0; }
+
+		hqos_write "q $(( 3 + idx )) 0 $up_min $up_max $wt"
+		hqos_write "q $(( 15 + idx )) 1 $dn_min $dn_max $wt"
+	done
+
+	CUSTOM_TIER=5
+	CUSTOM_NFT_RULES=""
+	config_foreach process_custom_rule rule
+
+	# Enable PPE FLOW_ACTION_PRIORITY -> QDMA hardware queue mapping
+	hqos_write "enable 1"
+
+	# Build standalone nftables classification table at priority mangle (-150),
+	# strictly BEFORE fw4 forward chain (priority 0) invokes flow add @ft!
+	local d1 d2 d3 d4
+	d1=$(dscp_action "$Q1_DSCP")
+	d2=$(dscp_action "$Q2_DSCP")
+	d3=$(dscp_action "$Q3_DSCP")
+	d4=$(dscp_action "$Q4_DSCP")
+
+	{
+		echo "table inet $NFT_TABLE {"
+		echo "	chain classify {"
+		echo "		type filter hook forward priority mangle; policy accept;"
+		echo ""
+		echo "		# 1. User custom rules (per-device IP/MAC/port & custom hardware rate limits)"
+		printf '%s' "$CUSTOM_NFT_RULES"
+		if [ "$builtin_rt" -eq 1 ]; then
+			echo ""
+			echo "		# 2. Built-in realtime / gaming / DNS / SSH / ICMP priority (Tier 1)"
+			echo "		meta l4proto { icmp, ipv6-icmp } meta priority set 0:1 $d1 accept"
+			echo "		udp dport { 53, 123, 853, 3478, 3479, 5060 } meta priority set 0:1 $d1 accept"
+			echo "		udp sport { 53, 123, 853, 3478, 3479, 5060 } meta priority set 0:1 $d1 accept"
+			echo "		tcp dport { 22, 53, 853 } meta priority set 0:1 $d1 accept"
+			echo "		tcp sport { 22, 53, 853 } meta priority set 0:1 $d1 accept"
+			echo "		ip dscp { ef, cs5, cs6 } meta priority set 0:1 accept"
+			echo "		ip6 dscp { ef, cs5, cs6 } meta priority set 0:1 accept"
+		fi
+		if [ "$builtin_bulk" -eq 1 ]; then
+			echo ""
+			echo "		# 3. Built-in bulk / P2P / BT throttling (Tier 4)"
+			echo "		th dport 6881-6999 meta priority set 0:4 $d4 accept"
+			echo "		th sport 6881-6999 meta priority set 0:4 $d4 accept"
+			echo "		ip dscp cs1 meta priority set 0:4 accept"
+			echo "		ip6 dscp cs1 meta priority set 0:4 accept"
+		fi
+		echo ""
+		echo "		# 4. Interactive web/video (HTTP/HTTPS/QUIC) -> Tier 2"
+		echo "		tcp dport { 80, 443 } meta priority set 0:2 $d2 accept"
+		echo "		tcp sport { 80, 443 } meta priority set 0:2 $d2 accept"
+		echo "		udp dport 443 meta priority set 0:2 $d2 accept"
+		echo "		udp sport 443 meta priority set 0:2 $d2 accept"
+		echo ""
+		echo "		# 5. All other forwarded traffic -> Tier 3 (default hardware queue)"
+		echo "		meta priority set 0:3 $d3"
+		echo "	}"
+		echo "}"
+	} > "$NFT_FILE"
+
+	nft delete table inet "$NFT_TABLE" 2>/dev/null || true
+	if ! nft -f "$NFT_FILE"; then
+		logger -t hqos "Failed to load nftables HQoS rules ($NFT_FILE)"
+		return 1
+	fi
+
+	# Reload fw4 flowtable so existing offloaded flows re-bind into updated QDMA queues
+	fw4 reload >/dev/null 2>&1 || true
+
+	logger -t hqos "MT7987 hardware QoS active (up=${up_mbps}M down=${down_mbps}M mode=${sch_mode})"
+}
+
+case "$1" in
+	start|reload)
+		start_hqos
+		;;
+	stop)
+		stop_hqos
+		;;
+	status)
+		[ -r "$HQOS_DBG" ] && cat "$HQOS_DBG" || echo "unavailable"
+		;;
+esac

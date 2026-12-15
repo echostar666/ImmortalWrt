@@ -1,0 +1,14 @@
+{
+	"luci-app-mt3600be": {
+		"description": "Grant access to GL-MT3600BE fan curve, button control, MT7987 HQoS, and per-device connection monitor",
+		"read": {
+			"ubus": {
+				"mt3600be": [ "status", "clients" ]
+			},
+			"uci": [ "fancontrol", "hwbutton", "hqos" ]
+		},
+		"write": {
+			"uci": [ "fancontrol", "hwbutton", "hqos" ]
+		}
+	}
+}

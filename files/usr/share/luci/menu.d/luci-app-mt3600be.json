@@ -1,0 +1,44 @@
+{
+	"admin/system/mt3600be": {
+		"title": "MT3600BE 硬件控制",
+		"order": 65,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-mt3600be" ]
+		}
+	},
+	"admin/system/mt3600be/fan": {
+		"title": "风扇温控曲线",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "mt3600be/fan"
+		}
+	},
+	"admin/system/mt3600be/button": {
+		"title": "拨动开关与按键",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "mt3600be/button"
+		}
+	},
+	"admin/system/mt3600be/hqos": {
+		"title": "硬件 QoS (HQoS)",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "mt3600be/hqos"
+		}
+	},
+	"admin/system/mt3600be/clients": {
+		"title": "设备连接数监控",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "mt3600be/clients"
+		}
+	}
+}
