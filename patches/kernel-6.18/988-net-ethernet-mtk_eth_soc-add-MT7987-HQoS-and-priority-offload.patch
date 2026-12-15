@@ -1,0 +1,399 @@
+From: GL-MT3600BE ImmortalWrt Builder <builder@local>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: add MT7987 HQoS QDMA control and FLOW_ACTION_PRIORITY offload
+
+Wire netfilter flowtable's FLOW_ACTION_PRIORITY into mtk_ppe_offload so
+nftables rules setting "meta priority set 0:<tier>" (tier 1..8) bind
+hardware-offloaded flows directly to dedicated QDMA hardware TX queues
+per egress port:
+  - GMAC1 (eth0 / WAN): Q4..Q11  (assigned to SCH0 for upload shaping)
+  - GMAC2 (eth1 / LAN): Q16..Q23 (assigned to SCH1 for wired download shaping)
+
+Wireless WED 3.1 flows bypass QDMA via WDMA as before and retain DSCP/ECN
+for WMM prioritization. Unmarked flows and disabled HQoS keep Q0..Q3
+default behavior unchanged.
+
+Expose /sys/kernel/debug/mtk_eth/hqos to configure QDMA V3 per-queue
+minimum guaranteed rate, maximum rate limit, WFQ weight, and per-scheduler
+aggregate rate caps, and automatically re-apply configured rates across
+DMA re-initialization.
+
+Signed-off-by: GL-MT3600BE ImmortalWrt Builder <builder@local>
+---
+ drivers/net/ethernet/mediatek/mtk_eth_soc.c     | 232 ++++++++++++++++++++++++
+ drivers/net/ethernet/mediatek/mtk_eth_soc.h     |  22 +++
+ drivers/net/ethernet/mediatek/mtk_ppe_offload.c |  26 ++-
+ 3 files changed, 275 insertions(+), 5 deletions(-)
+
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -264,5 +264,11 @@
+ /* QDMA TX Scheduler Rate Control Register */
+ #define MTK_QDMA_TX_SCH_MAX_WFQ		BIT(15)
++#define MTK_QDMA_TX_SCH_MAX_RATE_EN	BIT(11)
++#define MTK_QDMA_TX_SCH_MAX_RATE_MAN	GENMASK(10, 4)
++#define MTK_QDMA_TX_SCH_MAX_RATE_EXP	GENMASK(3, 0)
++
++#define MTK_HQOS_MAX_QUEUES		32
++#define MTK_HQOS_MAX_SCH		4
+ 
+ /* QDMA Global Configuration Register */
+ #define MTK_RX_2B_OFFSET	BIT(31)
+@@ -1355,5 +1359,22 @@ struct mtk_eth {
+ 		u8 adma_hang_count;
+ 	} reset;
++
++	bool				hqos_enable;
++	struct {
++		bool configured;
++		u8 sch;
++		u8 weight;
++		u32 min_kbps;
++		u32 max_kbps;
++	} hqos_q[MTK_HQOS_MAX_QUEUES];
++	struct {
++		bool configured;
++		bool wfq;
++		u32 max_kbps;
++	} hqos_sch[MTK_HQOS_MAX_SCH];
++#ifdef CONFIG_DEBUG_FS
++	struct dentry			*hqos_debugfs;
++#endif
+ };
+ 
+ /* struct mtk_mac -	the structure that holds the info about the MACs of the
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -26,6 +26,9 @@
+ #include <net/dst_metadata.h>
+ #include <net/page_pool/helpers.h>
+ #include <linux/genalloc.h>
++#include <linux/debugfs.h>
++#include <linux/seq_file.h>
++#include <linux/uaccess.h>
+ 
+ #include "mtk_eth_soc.h"
+ #include "mtk_wed.h"
+@@ -848,6 +850,238 @@ static void mtk_set_queue_speed(struct m
+ 	mtk_w32(eth, val, soc->reg_map->qdma.qtx_sch + ofs);
+ }
+ 
++static void mtk_hqos_encode_rate(u32 kbps, u32 *man, u32 *exp)
++{
++	u32 m = kbps;
++	u32 e = 0;
++
++	while (m > 127 && e < 6) {
++		m = DIV_ROUND_CLOSEST(m, 10);
++		e++;
++	}
++	if (m > 127)
++		m = 127;
++	*man = m;
++	*exp = e;
++}
++
++static void mtk_hqos_write_queue(struct mtk_eth *eth, u32 qid)
++{
++	const struct mtk_soc_data *soc = eth->soc;
++	u32 ofs, val, man, exp;
++	unsigned long flags;
++
++	if (!MTK_HAS_CAPS(soc->caps, MTK_QDMA) || qid >= soc->num_tx_queues ||
++	    qid >= MTK_HQOS_MAX_QUEUES)
++		return;
++
++	if (!eth->hqos_q[qid].configured) {
++		val = MTK_QTX_SCH_MIN_RATE_EN | MTK_QTX_SCH_LEAKY_BUCKET_SIZE;
++		if (mtk_is_netsys_v3_or_greater(eth) &&
++		    (soc->caps != MT7988_CAPS)) {
++			val |= FIELD_PREP(MTK_QTX_SCH_MIN_RATE_MAN_V3, 1) |
++			       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_EXP_V3, 4);
++		} else {
++			val |= FIELD_PREP(MTK_QTX_SCH_MIN_RATE_MAN, 1) |
++			       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_EXP, 4);
++		}
++	} else {
++		u8 sch = eth->hqos_q[qid].sch & 0x3;
++		u8 weight = eth->hqos_q[qid].weight;
++		u32 min_kbps = eth->hqos_q[qid].min_kbps;
++		u32 max_kbps = eth->hqos_q[qid].max_kbps;
++
++		val = FIELD_PREP(MTK_QTX_SCH_TX_SEL_V2, sch) |
++		      MTK_QTX_SCH_LEAKY_BUCKET_SIZE;
++
++		if (mtk_is_netsys_v3_or_greater(eth) &&
++		    (soc->caps != MT7988_CAPS)) {
++			if (min_kbps > 0) {
++				mtk_hqos_encode_rate(min_kbps, &man, &exp);
++				val |= MTK_QTX_SCH_MIN_RATE_EN |
++				       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_MAN_V3, man) |
++				       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_EXP_V3, exp);
++			}
++			if (max_kbps > 0) {
++				mtk_hqos_encode_rate(max_kbps, &man, &exp);
++				val |= MTK_QTX_SCH_MAX_RATE_EN_V3 |
++				       FIELD_PREP(MTK_QTX_SCH_MAX_RATE_MAN_V3, man) |
++				       FIELD_PREP(MTK_QTX_SCH_MAX_RATE_EXP_V3, exp);
++			}
++			val |= FIELD_PREP(MTK_QTX_SCH_MAX_RATE_WEIGHT_V3,
++					  clamp_t(u8, weight ? weight : 1, 1, 63));
++		} else {
++			if (min_kbps > 0) {
++				mtk_hqos_encode_rate(min_kbps, &man, &exp);
++				val |= MTK_QTX_SCH_MIN_RATE_EN |
++				       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_MAN, man) |
++				       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_EXP, exp);
++			}
++			if (max_kbps > 0) {
++				mtk_hqos_encode_rate(max_kbps, &man, &exp);
++				val |= MTK_QTX_SCH_MAX_RATE_EN |
++				       FIELD_PREP(MTK_QTX_SCH_MAX_RATE_MAN, man) |
++				       FIELD_PREP(MTK_QTX_SCH_MAX_RATE_EXP, exp);
++			}
++			val |= FIELD_PREP(MTK_QTX_SCH_MAX_RATE_WEIGHT,
++					  clamp_t(u8, weight ? weight : 1, 1, 15));
++		}
++	}
++
++	if (mtk_is_netsys_v1(eth))
++		val |= MTK_QTX_SCH_LEAKY_BUCKET_EN;
++
++	spin_lock_irqsave(&eth->page_lock, flags);
++	mtk_w32(eth, qid / MTK_QTX_PER_PAGE, soc->reg_map->qdma.page);
++	ofs = MTK_QTX_OFFSET * (qid % MTK_QTX_PER_PAGE);
++	mtk_w32(eth, val, soc->reg_map->qdma.qtx_sch + ofs);
++	spin_unlock_irqrestore(&eth->page_lock, flags);
++}
++
++static void mtk_hqos_write_sch(struct mtk_eth *eth)
++{
++	const struct mtk_soc_data *soc = eth->soc;
++	u16 s[MTK_HQOS_MAX_SCH];
++	int i;
++
++	if (!MTK_HAS_CAPS(soc->caps, MTK_QDMA))
++		return;
++
++	for (i = 0; i < MTK_HQOS_MAX_SCH; i++) {
++		u16 v = MTK_QDMA_TX_SCH_MAX_WFQ;
++
++		if (eth->hqos_enable && eth->hqos_sch[i].configured) {
++			v = eth->hqos_sch[i].wfq ? MTK_QDMA_TX_SCH_MAX_WFQ : 0;
++			if (eth->hqos_sch[i].max_kbps > 0) {
++				u32 man, exp;
++
++				mtk_hqos_encode_rate(eth->hqos_sch[i].max_kbps,
++						     &man, &exp);
++				v |= MTK_QDMA_TX_SCH_MAX_RATE_EN |
++				     FIELD_PREP(MTK_QDMA_TX_SCH_MAX_RATE_MAN, man) |
++				     FIELD_PREP(MTK_QDMA_TX_SCH_MAX_RATE_EXP, exp);
++			}
++		}
++		s[i] = v;
++	}
++
++	mtk_w32(eth, (u32)s[0] | ((u32)s[1] << 16), soc->reg_map->qdma.tx_sch_rate);
++	if (mtk_is_netsys_v2_or_greater(eth))
++		mtk_w32(eth, (u32)s[2] | ((u32)s[3] << 16),
++			soc->reg_map->qdma.tx_sch_rate + 4);
++}
++
++static void mtk_hqos_apply_all(struct mtk_eth *eth)
++{
++	u32 i;
++
++	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA))
++		return;
++
++	mtk_hqos_write_sch(eth);
++	for (i = 0; i < eth->soc->num_tx_queues && i < MTK_HQOS_MAX_QUEUES; i++) {
++		if (eth->hqos_q[i].configured)
++			mtk_hqos_write_queue(eth, i);
++	}
++}
++
++#ifdef CONFIG_DEBUG_FS
++static int mtk_hqos_debugfs_show(struct seq_file *m, void *v)
++{
++	struct mtk_eth *eth = m->private;
++	int i;
++
++	seq_printf(m, "enabled %d\n", eth->hqos_enable ? 1 : 0);
++	seq_printf(m, "num_tx_queues %u\n", eth->soc->num_tx_queues);
++	for (i = 0; i < MTK_HQOS_MAX_SCH; i++) {
++		if (!eth->hqos_sch[i].configured)
++			continue;
++		seq_printf(m, "sch %d wfq=%d max_kbps=%u\n",
++			   i, eth->hqos_sch[i].wfq ? 1 : 0,
++			   eth->hqos_sch[i].max_kbps);
++	}
++	for (i = 0; i < eth->soc->num_tx_queues && i < MTK_HQOS_MAX_QUEUES; i++) {
++		if (!eth->hqos_q[i].configured)
++			continue;
++		seq_printf(m, "q %d sch=%u min_kbps=%u max_kbps=%u weight=%u\n",
++			   i, eth->hqos_q[i].sch, eth->hqos_q[i].min_kbps,
++			   eth->hqos_q[i].max_kbps, eth->hqos_q[i].weight);
++	}
++
++	return 0;
++}
++
++static int mtk_hqos_debugfs_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, mtk_hqos_debugfs_show, inode->i_private);
++}
++
++static ssize_t mtk_hqos_debugfs_write(struct file *file,
++				      const char __user *user_buf,
++				      size_t count, loff_t *ppos)
++{
++	struct seq_file *m = file->private_data;
++	struct mtk_eth *eth = m->private;
++	char buf[128];
++	u32 a, b, c, d, e;
++	int len;
++
++	len = min_t(size_t, count, sizeof(buf) - 1);
++	if (copy_from_user(buf, user_buf, len))
++		return -EFAULT;
++	buf[len] = '\0';
++
++	if (sscanf(buf, "enable %u", &a) == 1) {
++		eth->hqos_enable = !!a;
++		if (!eth->hqos_enable) {
++			int i;
++
++			memset(eth->hqos_sch, 0, sizeof(eth->hqos_sch));
++			for (i = 0; i < eth->soc->num_tx_queues &&
++				    i < MTK_HQOS_MAX_QUEUES; i++) {
++				if (eth->hqos_q[i].configured) {
++					eth->hqos_q[i].configured = false;
++					mtk_hqos_write_queue(eth, i);
++				}
++			}
++			mtk_hqos_write_sch(eth);
++		} else {
++			mtk_hqos_apply_all(eth);
++		}
++	} else if (sscanf(buf, "sch %u %u %u", &a, &b, &c) == 3) {
++		if (a >= MTK_HQOS_MAX_SCH)
++			return -EINVAL;
++		eth->hqos_sch[a].configured = true;
++		eth->hqos_sch[a].wfq = !!b;
++		eth->hqos_sch[a].max_kbps = c;
++		mtk_hqos_write_sch(eth);
++	} else if (sscanf(buf, "q %u %u %u %u %u", &a, &b, &c, &d, &e) == 5) {
++		if (a >= eth->soc->num_tx_queues || a >= MTK_HQOS_MAX_QUEUES ||
++		    b >= MTK_HQOS_MAX_SCH)
++			return -EINVAL;
++		eth->hqos_q[a].configured = true;
++		eth->hqos_q[a].sch = b;
++		eth->hqos_q[a].min_kbps = c;
++		eth->hqos_q[a].max_kbps = d;
++		eth->hqos_q[a].weight = clamp_t(u32, e, 1, 63);
++		mtk_hqos_write_queue(eth, a);
++	} else {
++		return -EINVAL;
++	}
++
++	return count;
++}
++
++static const struct file_operations mtk_hqos_fops = {
++	.owner = THIS_MODULE,
++	.open = mtk_hqos_debugfs_open,
++	.read = seq_read,
++	.write = mtk_hqos_debugfs_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++#endif
++
+ static void mtk_gdm_mac_link_up(struct mtk_mac *mac,
+ 				struct phy_device *phy,
+ 				unsigned int mode, phy_interface_t interface,
+@@ -3015,6 +3235,8 @@ static int mtk_tx_alloc(struct mtk_eth *
+ 		mtk_w32(eth, val, soc->reg_map->qdma.tx_sch_rate);
+ 		if (mtk_is_netsys_v2_or_greater(eth))
+ 			mtk_w32(eth, val, soc->reg_map->qdma.tx_sch_rate + 4);
++		if (eth->hqos_enable)
++			mtk_hqos_apply_all(eth);
+ 	} else {
+ 		mtk_w32(eth, ring->phys_pdma, MT7628_TX_BASE_PTR0);
+ 		mtk_w32(eth, ring_size, MT7628_TX_MAX_CNT0);
+@@ -5295,6 +5517,13 @@ static int mtk_probe(struct platform_dev
+ 	platform_set_drvdata(pdev, eth);
+ 	schedule_delayed_work(&eth->reset.monitor_work,
+ 			      MTK_DMA_MONITOR_TIMEOUT);
++#ifdef CONFIG_DEBUG_FS
++	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA)) {
++		eth->hqos_debugfs = debugfs_create_dir("mtk_eth", NULL);
++		debugfs_create_file("hqos", 0644, eth->hqos_debugfs, eth,
++				    &mtk_hqos_fops);
++	}
++#endif
+ 
+ 	return 0;
+ 
+@@ -5333,5 +5562,8 @@ static void mtk_remove(struct platform_d
+ 	mtk_wed_exit();
+ 	mtk_hw_deinit(eth);
++#ifdef CONFIG_DEBUG_FS
++	debugfs_remove_recursive(eth->hqos_debugfs);
++#endif
+ 
+ 	netif_napi_del(&eth->tx_napi);
+ 	netif_napi_del(&eth->rx_napi);
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -221,7 +221,7 @@ mtk_flow_get_dsa_port(struct net_device
+ static int
+ mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
+ 			   struct net_device *dev, const u8 *dest_mac,
+-			   int *wed_index, u16 *wcid)
++			   int *wed_index, u16 *wcid, u32 priority)
+ {
+ 	struct mtk_wdma_info info = {};
+ 	struct mtk_mac *mac;
+@@ -276,6 +276,14 @@ mtk_flow_set_output_device(struct mtk_et
+ 	if (dsa_port >= 0 && dsa_port < MTK_DSA_USER_PORT_MAX) {
+ 		mac = netdev_priv(dev);
+ 		queue = mac->dsa_queue_base + mac->dsa_port_rank[dsa_port];
++	} else if (eth->hqos_enable && priority > 0 && priority <= 8 &&
++		   eth->soc->num_tx_queues >= 24 &&
++		   (pse_port == PSE_GDM1_PORT || pse_port == PSE_GDM2_PORT)) {
++		/* Dedicated per-port QDMA HQoS queues:
++		 *   GDM1 (WAN / eth0): Q4..Q11  (SCH0)
++		 *   GDM2 (LAN / eth1): Q16..Q23 (SCH1)
++		 */
++		queue = (pse_port == PSE_GDM1_PORT ? 3 : 15) + priority;
+ 	} else {
+ 		queue = pse_port - 1;
+ 	}
+@@ -295,6 +301,7 @@ mtk_flow_offload_replace(struct mtk_eth
+ 	struct mtk_flow_data data = {};
+ 	struct mtk_foe_entry foe;
+ 	struct mtk_flow_entry *entry;
++	u32 priority = 0;
+ 	int offload_type = 0;
+ 	int wed_index = -1;
+ 	u16 addr_type = 0;
+@@ -374,7 +381,9 @@ mtk_flow_offload_replace(struct mtk_eth
+ 		case FLOW_ACTION_REDIRECT:
+ 			odev = act->dev;
+ 			break;
+ 		case FLOW_ACTION_PRIORITY:
++			priority = act->priority;
++			break;
+ 		case FLOW_ACTION_CSUM:
+ 			break;
+ 		case FLOW_ACTION_VLAN_PUSH:
+@@ -478,7 +487,7 @@ mtk_flow_offload_replace(struct mtk_eth
+ 	}
+ 
+ 	err = mtk_flow_set_output_device(eth, &foe, odev, data.eth.h_dest,
+-					 &wed_index, &wcid);
++					 &wed_index, &wcid, priority);
+ 	if (err)
+ 		return err;
+ 
